@@ -374,18 +374,21 @@ def plot_fit(df: pd.DataFrame, fit: FitResult, holdout: Dict, save_path: Path):
     t = years - years[0]
     t_fine = np.linspace(t[0], t[-1], 400)
     fine = simulate_fit(fit.theta, t_fine)
+    band = prediction_confidence_band(fit, t_fine, n_samples=80, seed=42)
 
     fig, axes = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
     ax = axes[0]
+    ax.fill_between(years[0] + t_fine, band["hare_low"], band["hare_high"], color="#1f77b4", alpha=0.15, label="Hare 90% CI")
+    ax.fill_between(years[0] + t_fine, band["lynx_low"], band["lynx_high"], color="#d62728", alpha=0.15, label="Lynx 90% CI")
     ax.plot(years, df["hare"], "o", color="#1f77b4", label="Hare (observed)")
     ax.plot(years, df["lynx"], "s", color="#d62728", label="Lynx (observed)")
     ax.plot(years[0] + t_fine, fine[0], "-", color="#1f77b4", label="Hare (fitted)")
     ax.plot(years[0] + t_fine, fine[1], "-", color="#d62728", label="Lynx (fitted)")
     ax.set_ylabel("Pelts traded (thousands)")
     ax.set_ylim(0, 100)
-    ax.set_title(f"Fit on all 21 years - period {fit.period:.1f} years, "
+    ax.set_title(f"Fit on all 21 years (with 90% CI band) - period {fit.period:.1f} years, "
                  f"R2 hare {fit.metrics['hare']['r2']:.2f} / lynx {fit.metrics['lynx']['r2']:.2f}")
-    ax.legend(ncol=2, loc="upper right")
+    ax.legend(ncol=3, loc="upper right", fontsize=8)
     ax.grid(alpha=0.3)
 
     ax = axes[1]
