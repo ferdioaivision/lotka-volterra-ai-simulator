@@ -26,7 +26,7 @@ numerical trajectory is a direct check of the integration accuracy.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Iterable, List, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -181,6 +181,117 @@ def clipped_fraction(noisy_df: pd.DataFrame) -> float:
     """Fraction of noisy observations that were truncated at MIN_POPULATION."""
     cols = ["prey_noisy", "predator_noisy"]
     return float((noisy_df[cols] <= MIN_POPULATION).to_numpy().mean())
+
+
+@dataclass(frozen=True)
+class RosenzweigMacArthurParams:
+    """
+    Rosenzweig-MacArthur predator-prey model parameters.
+
+    ODE:
+        dx/dt = r * x * (1 - x / K) - (a * x * y) / (1 + a * h * x)
+        dy/dt = (e * a * x * y) / (1 + a * h * x) - m * y
+
+    Unlike classical Lotka-Volterra, this model includes logistic prey growth
+    (carrying capacity K) and saturating Holling Type II predation (handling time h),
+    producing either a damped spiral to a stable equilibrium or a true limit cycle.
+    """
+    r: float = 1.0     # Prey intrinsic growth rate
+    K: float = 50.0    # Prey carrying capacity
+    a: float = 0.3     # Predator attack rate
+    h: float = 0.4     # Handling time per prey
+    e: float = 0.6     # Conversion efficiency
+    m: float = 0.3     # Predator mortality rate
+    x0: float = 10.0   # Initial prey population
+    y0: float = 5.0    # Initial predator population
+
+    def __post_init__(self):
+        if any(v <= 0 for v in [self.r, self.K, self.a, self.h, self.e, self.m, self.x0, self.y0]):
+            raise ValueError("All parameters must be strictly positive.")
+
+    @property
+    def equilibrium(self) -> Tuple[float, float]:
+        """Coexistence equilibrium (x*, y*), or predator-extinction state (K, 0)."""
+        if self.e <= self.m * self.h:
+            return self.K, 0.0
+        x_eq = self.m / (self.a * (self.e - self.m * self.h))
+        if x_eq >= self.K:
+            return self.K, 0.0
+        y_eq = (self.r / self.a) * (1.0 - x_eq / self.K) * (1.0 + self.a * self.h * x_eq)
+        return x_eq, y_eq
+
+    @property
+    def regime(self) -> str:
+        """Qualitative dynamical regime predicted by Hopf stability analysis."""
+        x_eq, y_eq = self.equilibrium
+        if y_eq == 0.0:
+            return "Predator extinction (K, 0)"
+        hopf_threshold = 0.5 * (self.K - 1.0 / (self.a * self.h))
+        return "Limit cycle" if x_eq < hopf_threshold else "Stable equilibrium (damped spiral)"
+
+
+def rosenzweig_macarthur_ode(
+    t: float, z: np.ndarray, r: float, K: float, a: float, h: float, e: float, m: float
+) -> np.ndarray:
+    """Right-hand side of the Rosenzweig-MacArthur ODE system."""
+    x, y = z
+    predation = (a * x * y) / (1.0 + a * h * x)
+    dx_dt = r * x * (1.0 - x / K) - predation
+    dy_dt = e * predation - m * y
+    return np.array([dx_dt, dy_dt])
+
+
+def simulate_rosenzweig_macarthur(
+    params: RosenzweigMacArthurParams,
+    t_span: Tuple[float, float] = (0, 100),
+    t_eval_points: int = 1000,
+    method: str = "RK45",
+    rtol: float = 1e-8,
+    atol: float = 1e-8,
+) -> pd.DataFrame:
+    """Simulates the Rosenzweig-MacArthur model using scipy.integrate.solve_ivp."""
+    t_eval = np.linspace(t_span[0], t_span[1], t_eval_points)
+    z0 = np.array([params.x0, params.y0])
+    solution = solve_ivp(
+        fun=lambda t, z: rosenzweig_macarthur_ode(
+            t, z, params.r, params.K, params.a, params.h, params.e, params.m
+        ),
+        t_span=t_span,
+        y0=z0,
+        t_eval=t_eval,
+        method=method,
+        rtol=rtol,
+        atol=atol,
+    )
+    if not solution.success:
+        raise RuntimeError(f"ODE solver failed: {solution.message}")
+    return pd.DataFrame({"time": solution.t, "prey": solution.y[0], "predator": solution.y[1]})
+
+
+def simulate_multiple_orbits(
+    params: Union[LotkaVolterraParams, RosenzweigMacArthurParams],
+    scales: Iterable[float] = (0.4, 1.0, 1.8),
+    t_span: Tuple[float, float] = (0, 100),
+    t_eval_points: int = 1000,
+) -> Dict[str, pd.DataFrame]:
+    """
+    Simulates multiple orbits obtained by scaling the initial offset from the equilibrium.
+    Works for both LotkaVolterraParams and RosenzweigMacArthurParams.
+    """
+    x_eq, y_eq = params.equilibrium
+    sim_fn = simulate if isinstance(params, LotkaVolterraParams) else simulate_rosenzweig_macarthur
+    cls = type(params)
+    base_fields = {k: getattr(params, k) for k in params.__dataclass_fields__ if k not in ("x0", "y0")}
+
+    orbits: Dict[str, pd.DataFrame] = {}
+    for scale in scales:
+        x0 = max(x_eq + scale * (params.x0 - x_eq), 0.5)
+        y0 = max(y_eq + scale * (params.y0 - y_eq), 0.5)
+        orbit_params = cls(**base_fields, x0=x0, y0=y0)
+        orbits[f"scale={scale:.1f}x ({x0:.1f}, {y0:.1f})"] = sim_fn(
+            orbit_params, t_span=t_span, t_eval_points=t_eval_points
+        )
+    return orbits
 
 
 if __name__ == "__main__":

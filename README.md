@@ -2,9 +2,9 @@
 
 ![Python](https://img.shields.io/badge/Python-3.9%2B-blue) ![License](https://img.shields.io/badge/License-MIT-green) [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://lotka-volterra-ai-simulator.streamlit.app/)
 
-Predator-prey population dynamics with the Lotka-Volterra equations: numerical integration checked against the model's conserved quantity, one-step-ahead machine-learning prediction evaluated against a persistence baseline **and on orbits unseen during training**, and a fit to the Hudson Bay lynx-hare series validated on held-out years.
+Predator-prey population dynamics with the Lotka-Volterra and Rosenzweig-MacArthur equations: numerical integration checked against the classical conserved quantity, one-step and multi-step machine-learning prediction including **SINDy symbolic ODE discovery** evaluated against a persistence baseline and on unseen orbits, and a real-data fit to the Hudson Bay lynx-hare series with parameter confidence intervals, AIC/BIC model comparison, and held-out validation.
 
-Author: Kokouvi Ferdinand DJATA - GitHub: [@ferdioaivision](https://github.com/ferdioaivision) (Ferdio AI Vision). Tested with Python 3.12.
+Author: Kokouvi Ferdinand DJATA - GitHub: [@ferdioaivision](https://github.com/ferdioaivision) (Ferdio AI Vision). Tested with Python 3.12 / 3.14.
 
 ---
 
@@ -27,13 +27,18 @@ Integration uses `scipy.integrate.solve_ivp` (RK45, `rtol = atol = 1e-8`). Since
 
 The default initial state (10, 5) is close to the equilibrium (4, 2.75). A start far from it (e.g. (40, 9)) makes the prey almost extinct for most of the run and the noisy data mostly noise floor, and the app warns about it.
 
+An extended **Rosenzweig-MacArthur** model (`RosenzweigMacArthurParams`, `simulate_rosenzweig_macarthur`) is also provided, adding logistic prey growth (carrying capacity `K`) and Holling Type II saturating predation (handling time `h`), which produces either damped oscillations to a stable equilibrium or true limit cycles depending on the Hopf stability threshold.
+
 ![Simulation](figures/simulation_overview.png)
 
-## 2. One-step-ahead prediction
+## 2. Machine learning: one-step, SINDy discovery & multi-step rollout
 
 Task: `[prey(t), predator(t)] -> [prey(t+1), predator(t+1)]` on a simulated trajectory with Gaussian observation noise (standard deviation = 5 % of the mean population, values clipped below at 0.1; 0.1 % of observations are clipped). Chronological 80/20 split, no shuffling.
 
-Three predictors are compared. **Persistence** (`next = current`) is the reference: with a time step of about 0.1, consecutive states are nearly identical, so it already scores R2 close to 1.
+Four predictors are compared. **Persistence** (`next = current`) is the reference: with a time step of about 0.1, consecutive states are nearly identical, so it already scores R2 close to 1. **SINDy (derivative)** (`SINDyPredictor`) estimates smoothed derivatives via Savitzky-Golay filtering, discovers sparse degree-2 polynomial ODEs via Sequentially Thresholded Least Squares (STLSQ), and integrates forward with RK4.
+
+From 5 % noisy data on a single orbit, SINDy recovers:
+`dx/dt = 1.098*x - 0.399*x*y` (true: `1.1*x - 0.4*x*y`) and `dy/dt = -0.398*y + 0.099*x*y` (true: `-0.4*y + 0.1*x*y`).
 
 **A. Same orbit** (test window on the same closed orbit as the training data):
 
@@ -42,6 +47,7 @@ Three predictors are compared. **Persistence** (`next = current`) is the referen
 | Persistence | 0.989 | 0.983 | 1.00 | 1.00 |
 | LinearRegression | 0.993 | 0.987 | 0.59 | 0.75 |
 | RandomForestRegressor | 0.996 | 0.990 | 0.36 | 0.60 |
+| SINDy (derivative) | 0.996 | 0.988 | 0.36 | 0.70 |
 
 **B. Unseen orbits** (same system, other initial conditions, models not retrained). MSE relative to persistence, prey / predator (above 1 = worse than repeating the current state):
 
@@ -49,10 +55,20 @@ Three predictors are compared. **Persistence** (`next = current`) is the referen
 |---|---|---|
 | LinearRegression | 0.80 / 0.92 | 0.64 / 0.63 |
 | RandomForestRegressor | 9.3 / 29 | 11.5 / 16 |
+| SINDy (derivative) | 0.77 / 0.93 | 0.10 / 0.48 |
+
+**C. Multi-step recursive rollout (150 steps)** from the first test state (R2 prey / predator):
+
+| Model | R2 prey | R2 predator | Prey MSE / persistence |
+|---|---|---|---|
+| Persistence | -0.609 | -0.026 | 1.00 |
+| LinearRegression | 0.230 | 0.265 | 0.48 |
+| RandomForestRegressor | -0.378 | -0.407 | 0.86 |
+| SINDy (derivative) | 0.996 | 0.991 | 0.0027 |
 
 ![Generalization](figures/generalization.png)
 
-**Interpretation.** Within the training orbit the three models are close, and the forest looks best. On other orbits the forest is 9 to 29 times worse than persistence, while the linear model stays better than persistence: the forest predicts piecewise-constant values inside the region covered by its training data and cannot extrapolate, so its advantage on the same orbit comes from memorising that orbit. Near the equilibrium the dynamics are approximately linear, which explains why the linear model transfers. These experiments therefore do **not** show that the ecological interaction requires a non-linear model. Next steps: train on several orbits, or predict the derivative instead of the next state.
+**Interpretation.** Within the training orbit the models look close, and the random forest appears strong. On unseen orbits the forest is 9 to 29 times worse than persistence because tree ensembles predict piecewise-constant values inside the training convex hull and cannot extrapolate. In contrast, learning the underlying derivative equations with **SINDy** recovers the governing physics, beats persistence on unseen orbits, and remains accurate over 150-step recursive rollouts (`R2 > 0.99`). Multi-orbit training (`train_on_multiple_orbits`) is also available in `src/ai_model.py` and the Streamlit app.
 
 ## 3. Fit to real data: Hudson Bay lynx-hare, 1900-1920
 
@@ -83,17 +99,20 @@ Hold-out check: refitted on 1900-1912 only, the forecast for 1913-1920 has an RM
 
 ```
 lotka-volterra-ai-simulator/
+├── .github/workflows/ci.yml      # GitHub Actions pytest + CLI checks
 ├── data/
 │   ├── population_data.csv       # generated by src/simulation.py
 │   └── lynx_hare_real.csv
 ├── figures/                      # produced by the notebook and real_data_validation.py
 ├── notebooks/main_analysis.ipynb
 ├── src/
-│   ├── simulation.py
-│   ├── ai_model.py
-│   └── real_data_validation.py
+│   ├── simulation.py             # Classical LV + Rosenzweig-MacArthur + multi-orbit
+│   ├── ai_model.py               # Persistence, Linear, RF, SINDy, multi-orbit & rollout
+│   └── real_data_validation.py   # Multi-start LV & RM fit, Jacobian CI, AIC/BIC, hold-out
+├── tests/                        # pytest unit & integration suite
 ├── app.py                        # Streamlit app (3 tabs)
-└── requirements.txt
+├── requirements.txt
+└── requirements-dev.txt
 ```
 
 ## 5. Installation and usage
@@ -103,10 +122,11 @@ All commands are run from the repository root.
 ```bash
 git clone https://github.com/ferdioaivision/lotka-volterra-ai-simulator.git
 cd lotka-volterra-ai-simulator
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 
+pytest -v                            # run the automated test suite
 python src/simulation.py             # generates data/population_data.csv, prints the invariant drift
-python src/ai_model.py               # same-orbit and unseen-orbit evaluation
+python src/ai_model.py               # same-orbit, unseen-orbit, SINDy & rollout evaluation
 python src/real_data_validation.py   # multi-start fit + hold-out, saves figures/real_vs_fitted.png
 python src/real_data_validation.py --unweighted   # plain least squares, for comparison with the published fit
 streamlit run app.py                 # interactive app
@@ -117,9 +137,8 @@ The notebook must be run from the `notebooks/` folder.
 ## 6. Limitations and future work
 
 - Simulated data: a noisy exact solution of the model itself, so the machine-learning results say nothing about real ecosystems.
-- Real data: 21 points per species, one region, pelt counts as a proxy, one hold-out split, no uncertainty estimate on the parameters. The series is a compilation of trading records, several versions of it circulate, and the lineage of this particular version is not documented in the slides it is taken from.
-- The classical model has no carrying capacity, seasonality or environmental noise. Extension: Rosenzweig-MacArthur (logistic prey growth, saturating predation).
-- Machine learning: single-orbit training. Extensions: several training orbits, derivative prediction, multi-step forecasting.
+- Real data: 21 points per species, one region, pelt counts as a proxy. Jacobian-based parameter confidence intervals and Monte Carlo trajectory bands assume locally linear Gaussian errors. The series is a compilation of trading records, several versions of it circulate, and the lineage of this particular version is not documented in the slides it is taken from.
+- Environmental stochasticity / seasonality (time-varying growth rates) could be added in future extensions.
 
 ## 7. References
 
